@@ -13,7 +13,8 @@ insertions that depth cleanup exists to remove.  Records are oriented to the lon
 before 0.6.6 misplaced minus-strand rows), consensus columns supported by fewer than max(2, half the median)
 aligned copies are dropped, at the ends and inside (te-composer keeps a span carried by a single copy: on
 lotus a 3.3 kb insertion in 1 of 4 copies cost 7.2 Mb of false positives), and a cluster whose consensus
-cannot be built keeps its exemplar.  LTR inputs longer than twice the cluster's median length are left out.  Models keep the exemplar's record names, so
+cannot be built keeps its exemplar (with --big-only it is left out of the output, so stage B treats it as a smaller
+cluster).  LTR inputs longer than twice the cluster's median length are left out.  Models keep the exemplar's record names, so
 family.py and the reports trace them as before.  Validated on rice, 2026-10-19 (experiment 2, arm T): 273
 curated families recovered in full against 260 for exemplars, precision 98.26 vs 98.24.  With the column
 gate (arm G): rice 273, precision 98.27; lotus 250 vs 225 for exemplars, precision 92.50 vs 92.36 (ends-only
@@ -147,7 +148,8 @@ def main():
             th = 8 if sum(len(raw[n]) for n in names) > 500_000 else 2
             r = subprocess.run([a.te_composer, '--silent', '--threads', str(th), '--name', tag, '--consensus', out,
                                 '--format', 'fasta', fa, stk], stderr=open(os.path.join(a.work, tag + '.log'), 'w'))
-            if r.returncode: return None
+            if r.returncode:
+                crashed.append(f'{tag} (exit {r.returncode}, {os.path.join(a.work, tag + ".log")})'); return None
             open(ok, 'w').close()
         if not os.path.exists(out): return None   # e.g. nothing aligns above te-composer's minimum score
         s = ''.join(l.strip() for l in open(out) if not l.startswith('>'))
@@ -157,6 +159,7 @@ def main():
         # longest copy, and the two could be reverse complements of each other)
         return turned(gate(stk, s), kmers(core[core_recs[c][kind]].upper()))
 
+    crashed = []   # te-composer runs that exited with an error (a cluster with nothing to align is not one)
     premade = read_fa(a.premade) if a.premade else {}
     jobs = [(c, k) for c in core_recs if c not in sd and len(members[c]) >= a.min_cons for k in ('LTR', 'INT')
             if k in core_recs[c] and core_recs[c][k] not in premade]
@@ -169,6 +172,10 @@ def main():
         for c, cr in core_recs.items():
             if c in sd: st['segmental-duplication clusters left out'] += 1; continue
             if a.big_only and len(members[c]) < a.min_cons: continue
+            # --big-only (stage B): reps.fa holds consensus records only; a cluster without one stays with the
+            # smaller clusters, its elements' own records going through depth cleanup
+            if a.big_only and any(not cons.get((c, kind)) for kind in cr if (c, kind) in cons):
+                st['consensus failed, cluster left with the smaller ones'] += 1; continue
             for kind, name in sorted(cr.items()):
                 # a stage B representative's core record is its consensus after depth, nested and exemplar
                 # excision; premade only marks it as built (its raw consensus can still hold a cut insertion)
@@ -179,6 +186,9 @@ def main():
                 else: st[f'{kind} exemplar (cluster < {a.min_cons})'] += 1
                 fh.write(f'>{name}\n{s or core[name]}\n')
     for k, v in sorted(st.items()): print(f'{k}: {v}')
+    if crashed:
+        print(f'WARNING: te-composer failed on {len(crashed)} consensus job(s), counted as "consensus failed" above: '
+              + ', '.join(crashed[:5]) + (' ...' if len(crashed) > 5 else ''))
 
 
 if __name__ == '__main__':

@@ -61,7 +61,10 @@ the boxes of the pipeline figure):
                  search is then repeated on the cut models: an LTR model whose median depth rose
                  --depth-jump-fold (20) and whose element has neither a TSD nor TG..CA ends took over a
                  cut segment's copies and is dropped (mm10: two LTR models of L1 sequence, 101x and 60x,
-                 44 Mb outside the curated LTRs; zebra finch fam0093, 170x with TSD and TG..CA, is real)
+                 44 Mb outside the curated LTRs; zebra finch fam0093, 170x with TSD and TG..CA, is real).
+                 Last, a record at least --model-satellite-max (0.6) satellite is dropped (satellite_models.py,
+                 ltr-forage's satellite test on the record): a consensus can gather a satellite from members that
+                 each pass the element test (maize: a CentC LTR record, 0.72, 4.8 Mb of CentC)
   23  families   80-80 families (LTRs and internals both), gap-aware, Gypsy/Copia class names; then each record
                  turned to its element's coding strand (orient_models.py: protein domains, else the PBS; families.tsv
                  orientation and flipped)
@@ -87,13 +90,17 @@ an artifact mechanism, not lower novelty.
 External programs: ltr-forage, sufr (>= 0.8.0), rmblastn (Rust), te-composer (dfam-curator >= 0.6.6), and nail
 (>= 0.7.1) with MMseqs2 for ltr-forage's domain search, found from the options, the environment (LTRFORAGE,
 SUFR, RMBLASTN, TE_COMPOSER, NAIL, MMSEQS) or PATH; Python 3 with numpy."""
-import argparse, concurrent.futures, glob, os, random, re, shutil, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures, glob, os, random, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))   # through symlinks (an LTR_FORAGE_DIR of links)
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from records import fasta_index   # noqa: E402
 STEPS = ['sample', 'index', 'ltr-forage', 'polya-family', 'precluster', 'premodels', 'depth', 'nested', 'cluster', 'flank', 'contain', 'excise', 'pbs', 'tier',
          'models', 'mdepth', 'families', 'seeds', 'evidence']
 AVA = 'qseqid sseqid pident length qstart qend sstart send qlen slen bitscore'.split()
+# families.tsv's columns (family.py writes the first 7, orient_models.py and mask_share.py add the others)
+FAMILIES_COLUMNS = ('family', 'new_name', 'origin', 'kind', 'len', 'status', 'class', 'orientation', 'flipped', 'est_genome_pct')
 # the run's products, moved from <outdir>/work to <outdir> at the end (copied with --keep-work)
 PRODUCTS = ('library.fa', 'library.stk', 'families.tsv', 'cand.tsv', 'evidence.html')
 # the screen's headings: each step's group and, in the library building, its stage range
@@ -106,17 +113,18 @@ GROUPS = {'sample': (PREP, None), 'index': (PREP, None), 'ltr-forage': (DETECT, 
           'evidence': (BUILD, 'stage    24: evidence page')}
 # the options each step's output depends on (argparse names); a finished step is not skipped when one changed
 STEP_OPTIONS = {
-    'sample': ['sample_above', 'sample_frac', 'window_kb', 'seed', 'sample_file', 'min_depth', 'abs_depth'],
+    'sample': ['sample_above', 'sample_frac', 'window_kb', 'seed', 'sample_file'],
     'index': [],
     'ltr-forage': ['no_fastan', 'overlaps', 'forage_arg', 'mask_bed'],   # programs and profiles: in run.log
     'polya-family': ['polya_family', 'polya_pool', 'no_polya_rescue', 'seed'],
     'precluster': ['greedy_above', 'greedy_batch', 'greedy_reps', 'word'],
     'premodels': ['early_tier', 'tier', 'min_cons'],
-    'depth': ['depth_rounds', 'no_depth_remap', 'depth_word'],
+    'depth': ['depth_rounds', 'no_depth_remap', 'depth_word', 'min_depth', 'abs_depth'],
     'nested': ['word'], 'cluster': ['word'], 'flank': ['no_flank'], 'contain': ['word'], 'excise': ['word'], 'pbs': [],
     'tier': ['tier'],
     'models': ['min_cons'],
-    'mdepth': ['no_model_depth', 'model_depth_ratio', 'int_copies_max', 'depth_jump_fold', 'depth_word', 'polya_family'],
+    'mdepth': ['no_model_depth', 'model_depth_ratio', 'int_copies_max', 'depth_jump_fold', 'depth_word', 'polya_family', 'min_depth',
+               'model_satellite_max'],
     'families': ['word'],
     'seeds': ['seed_copies', 'mask_warn'],
     'evidence': ['evidence_reference'],
@@ -139,15 +147,26 @@ def version_tuple(line):
 
 def sufr_index_problem(path):
     """Why the sufr index at path will not do for ltr-forage, from its header (None when it will): it must be
-    sufr 0.8.0's format (version 7) and have the LCP array (sufr create --write-lcp)."""
+    sufr 0.8.0's format (version 7), have the LCP array (sufr create --write-lcp), fold lowercase bases (not
+    --soft-mask preserve) and not be sorted on a spaced seed (--seed-mask); the checks ltr-forage makes.
+    Header: version, soft-mask mode, its byte, integer size, then u64s text_len, text_pos, sa_pos, lcp_pos,
+    num_suffixes, num_sequences, the sequence starts (integer size each), the seed mask's length."""
     with open(path, 'rb') as fh:
-        head = fh.read(36)
-    if len(head) < 36:
-        return 'it is not a sufr index (too short)'
-    if head[0] != 7:
-        return f'it is a sufr index of format version {head[0]} (sufr 0.7 or older); ltr-forage reads sufr 0.8.0\'s'
+        head = fh.read(52)
+        if len(head) < 52 or head[3] not in (4, 8) or head[1] > 2:
+            return 'it is not a sufr index'
+        if head[0] < 7:
+            return f'it is a sufr index of format version {head[0]} (sufr 0.7 or older); ltr-forage reads sufr 0.8.0\'s'
+        if head[0] > 7:
+            return f'it is a sufr index of format version {head[0]}, newer than the sufr 0.8.0 format ltr-forage reads'
+        fh.seek(52 + int.from_bytes(head[44:52], 'little') * head[3])
+        seed_mask_len = int.from_bytes(fh.read(8), 'little')
     if int.from_bytes(head[28:36], 'little') == 0:
         return 'it has no LCP array (sufr create --write-lcp)'
+    if head[1] == 1:
+        return 'it keeps the genome\'s lowercase bases (sufr create --soft-mask preserve)'
+    if seed_mask_len:
+        return 'it was built with a spaced seed (sufr create --seed-mask)'
     return None
 
 
@@ -157,19 +176,26 @@ def find_tool(opt, env, name, check=None, min_version=None, flag='--version', op
     on PATH too, and only the Rust port takes the options used here); with min_version, only one at
     least that version."""
     seen = []
-    for p in (opt, os.environ.get(env), shutil.which(name)):
+    need = f' >= {".".join(map(str, min_version))}' if min_version else ''
+    flag_name = f'--{option or name.replace("_", "-")}'
+    for i, p in enumerate((opt, os.environ.get(env), shutil.which(name))):
+        why = None
         if not (p and os.path.isfile(p) and os.access(p, os.X_OK)):
-            continue
-        if check and check not in subprocess.run([p, '--help'], capture_output=True, text=True).stdout:
-            continue
-        if min_version:
+            why = 'not an executable file' if p else None
+        elif check and check not in subprocess.run([p, '--help'], capture_output=True, text=True).stdout:
+            why = f'not the {check}'
+        elif min_version:
             v = version_tuple(tool_version(p, flag))
             if v is None or v < min_version:
-                seen.append(f'{p} ({".".join(map(str, v)) if v else "unknown version"})'); continue
-        return os.path.abspath(p)
-    need = f' >= {".".join(map(str, min_version))}' if min_version else ''
+                why = f'version {".".join(map(str, v)) if v else "unknown"}, {need.strip()} needed'
+                seen.append(f'{p} ({".".join(map(str, v)) if v else "unknown version"})')
+        # a program named on the command line is used or the run stops; it is never quietly swapped for another
+        if i == 0 and p and why:
+            sys.exit(f'ltr_library: {flag_name} {p}: {why}')
+        if p and not why:
+            return os.path.abspath(p)
     sys.exit(f'ltr_library: cannot find {name}{need}' + (f' ({check})' if check else '') +
-             (f'; too old: {", ".join(seen)}' if seen else '') + f'; give --{option or name.replace("_", "-")} or set {env}')
+             (f'; too old: {", ".join(seen)}' if seen else '') + f'; give {flag_name} or set {env}')
 
 
 def read_fasta(path):
@@ -231,16 +257,22 @@ class Run:
         if not os.path.isdir(self.out) and os.path.exists(os.path.join(self.top, 'library.fa')):
             sys.exit(f'ltr_library: {self.top} holds a finished run whose intermediate files were removed; use a new outdir'
                      + (' (--keep-work keeps them, for a later --from)' if a.from_step else ''))
+        # a work/ this script did not make (it makes .done/ first) is someone's folder: a successful run removes work/
+        if os.path.isdir(self.out) and not os.path.isdir(os.path.join(self.out, '.done')):
+            sys.exit(f'ltr_library: {self.out} exists and was not made by ltr_library.py (a finished run removes '
+                     f'<outdir>/work); use another outdir')
         self.group = self.sub = None; self.skipped = []
+        os.makedirs(os.path.join(self.out, '.done'), exist_ok=True)
         os.makedirs(os.path.join(self.out, 'logs'), exist_ok=True)
         os.makedirs(os.path.join(self.out, 'elem'), exist_ok=True)
-        os.makedirs(os.path.join(self.out, '.done'), exist_ok=True)
         # temporary files of every step go under the outdir, not the system /tmp, unless --tmpdir names another
         # place (the domain search's scratch is about 2 GB for a primate genome)
         self.tmp = os.path.abspath(a.tmpdir) if a.tmpdir else os.path.join(self.out, 'tmp')
         os.makedirs(self.tmp, exist_ok=True)
         os.environ['TMPDIR'] = self.tmp; tempfile.tempdir = self.tmp
-        self.env = dict(os.environ, TSV=os.path.join(self.out, 'cand.tsv'), RMBLASTN=a.rmblastn, WORD=str(a.word))
+        # GENOME_FAI: where the helpers keep the genome's index (records.fasta_index), never beside the genome
+        self.env = dict(os.environ, TSV=os.path.join(self.out, 'cand.tsv'), RMBLASTN=a.rmblastn, WORD=str(a.word),
+                        GENOME_FAI=os.path.join(self.out, 'genome.fai'), PYTHON=sys.executable)
         redo = STEPS[STEPS.index(a.from_step):] if a.from_step else []
         # stage A and B outputs from step 12 on don't mix: a rerun keeps the mode its finished steps were made in.
         # Checked before --from removes any marker, so a refused rerun leaves the directory as it was
@@ -339,7 +371,7 @@ class Run:
             if diff:
                 sys.exit(f'ltr_library: step {name} in {self.out} was made with other options ({"; ".join(diff)}). '
                          f'Rerun with --from {name} to redo it and the steps after it, or with the options it was made with')
-            if not (name == 'index' and self.a.sufr_index): self.skipped.append(name)
+            self.skipped.append(name)
             return
         if self.skipped and self.group is None:
             self.log(f'Resuming: {len(self.skipped)} finished step(s) kept ({self.skipped[0]} to {self.skipped[-1]}); '
@@ -361,6 +393,9 @@ class Run:
         total, ns = genome_stats(self.genome, check_names=True)
         if total == 0:
             sys.exit(f'ltr_library: no sequence in {self.genome}')
+        # the index the helpers read regions by (steps 11b, 17, 24); made now, so a file it cannot address stops the run here
+        try: fasta_index(self.genome, self.env['GENOME_FAI'])
+        except ValueError as e: sys.exit(f'ltr_library: {e}')
         mb = (total - ns) / 1e6
         # an earlier run's sample goes first: for a small genome it is a symlink to the genome, which a copy or
         # a new sample written to the same name would follow and overwrite
@@ -378,15 +413,22 @@ class Run:
         # 373 Mb: 50 / 500) and capped at 50: every tuned genome used <= 50, and lotus (708 Mb,
         # uncapped 95 / 950) lost 2 points of precision (90.35 vs 92.36 at 50 / 500) because higher
         # floors trim less; excise_by_depth.py multiplies them by the sample's --scale
-        mind = a.min_depth if a.min_depth is not None else min(50, max(5, round(50 * mb / 373)))
-        absd = a.abs_depth if a.abs_depth is not None else 10 * mind
         with open(self.path('sample.txt'), 'w') as fh:
-            fh.write(f'genome_mb\t{mb:.1f}\nn_frac\t{ns / total:.4f}\nscale\t{frac:.4f}\nmin_depth\t{mind}\nabs_depth\t{absd}\n'
-                     f'kind\t{kind}\n')
+            fh.write(f'genome_mb\t{mb:.1f}\nn_frac\t{ns / total:.4f}\nscale\t{frac:.4f}\nkind\t{kind}\n')
+        mind, absd = self.floors(f'{mb:.1f}')
         self.log(f'  genome {mb:.1f} Mb non-N; depth sample {frac:.1%} of the genome; floors {mind} / {absd}', 'user')
 
+    def floors(self, genome_mb):
+        """--min-depth and --abs-depth, or their defaults for this genome size (set at the steps that use them, so
+        changing one redoes from step 14, not from the sample)."""
+        a = self.a
+        mind = a.min_depth if a.min_depth is not None else min(50, max(5, round(50 * float(genome_mb) / 373)))
+        return mind, a.abs_depth if a.abs_depth is not None else 10 * mind
+
     def params(self):
-        return dict(l.rstrip('\n').split('\t') for l in open(self.path('sample.txt')))
+        p = dict(l.rstrip('\n').split('\t') for l in open(self.path('sample.txt')))
+        p['min_depth'], p['abs_depth'] = map(str, self.floors(p['genome_mb']))
+        return p
 
     def drop_full_copies(self, restore_lib=False):
         """Remove early_tier.py's copies of the full raw library (<file>.all), which it otherwise copies back over
@@ -453,6 +495,7 @@ class Run:
         self.sh([sys.executable, os.path.join(HERE, 'consensus_models.py'), 'exemplar_raw.fa', 'lib.fa', 'elem/clusters_raw.json',
                  'reps.fa', '--big-only', '--min-cons', a.min_cons, '--jobs', max(1, a.threads // 2),
                  '--te-composer', a.te_composer, '--work', 'cons'], 'premodels.log', stdout='premodels.txt')
+        self.cons_report('premodels.txt')
         self.sh([sys.executable, os.path.join(HERE, 'stage_b.py'), 'split', 'elem/clusters_raw.json', 'lib.fa', 'reps.fa',
                  'depth_lib.fa', 'elem/reps.json', '--min-cons', a.min_cons], 'premodels.log', stdout='split.txt')
         self.log('  ' + open(self.path('split.txt')).read().strip())
@@ -566,6 +609,15 @@ class Run:
                  'models.nodepth.fa', '--sd', 'sd_clusters.tsv', '--min-cons', a.min_cons if a.min_cons > 0 else 10 ** 9,
                  '--jobs', max(1, a.threads // 2), '--te-composer', a.te_composer, '--work', 'cons',
                  *(['--premade', 'reps.fa'] if a.stage_b else [])], 'models.log', stdout='models.txt')
+        self.cons_report('models.txt')
+
+    def cons_report(self, txt):
+        """consensus_models.py's counts of clusters whose consensus could not be built, to run.log (work/ goes at the end)."""
+        for l in open(self.path(txt)):
+            if l.startswith('WARNING'):
+                self.log(f'  {l.strip()} (logs under {self.out}; --keep-work keeps them)', 'warn')
+            elif 'failed' in l:
+                self.log('  ' + l.strip())
 
     def drop_raw_hits(self, *dirs):
         """The unfiltered hits of a finished depth step (gigabytes: every sample locus against every record it matches)."""
@@ -573,11 +625,27 @@ class Run:
             for f in glob.glob(self.path(d, 'batches', 'raw*.tsv')): os.remove(f)
 
     def mdepth(self):
+        self.mdepth_models()
+        self.satellite_models()
+
+    def mdepth_models(self):
+        # every cluster may be gone before step 22 (all tiered out or SD-flagged): no models, nothing to check
+        if not any(True for _ in read_fasta(self.path('models.nodepth.fa'))):
+            shutil.copy(self.path('models.nodepth.fa'), self.path('models.fa')); return
         src = self.polya_cut()
         if self.a.no_model_depth:
             shutil.copy(self.path(src), self.path('models.fa')); return
         self.mdepth_passes(src)
         self.drop_raw_hits('mclean', 'mclean2', 'mclean3')
+
+    def satellite_models(self):
+        """Drop the records that are mostly a satellite array (satellite_models.py): a consensus can gather one from
+        members that each pass ltr-forage's element test (maize: 4.8 Mb of CentC masked as LTR/Gypsy)."""
+        if self.a.model_satellite_max > 1: return
+        os.replace(self.path('models.fa'), self.path('models.presat.fa'))
+        self.py('satellite_models.py', 'models.presat.fa', 'models.fa', '--max', self.a.model_satellite_max,
+                '--report', 'satellite_models.tsv', log='mdepth.log', stdout='satellite_models.txt')
+        self.log('  ' + open(self.path('satellite_models.txt')).read().strip())
 
     def polya_cut(self):
         """The models without what step 11b's sampled poly-A-terminated repeats cover (polya_cut.py); the file the depth
@@ -655,7 +723,23 @@ class Run:
         a = self.a
         os.makedirs(self.path('seeds'), exist_ok=True)
         for f in glob.glob(self.path('seeds', '*.stk')): os.remove(f)   # a killed run's, numbered by its library's order
-        self.search('library.fa', 'depth_sample.fa', 50, 'seeds/hits.tsv', ['qseqid', 'sseqid', 'sstart', 'send', 'bitscore'], 'seeds.log')
+        # only a sample of the genome's windows names them <sequence>_<0-based start>; the whole genome and a
+        # --sample-file keep their own names (sample.txt of older runs has no kind: a symlink is the genome)
+        kind = self.params().get('kind', 'genome' if os.path.islink(self.path('depth_sample.fa')) else 'windows')
+        cols = ['qseqid', 'sseqid', 'sstart', 'send', 'bitscore']
+        if kind == 'windows':
+            self.search('library.fa', 'depth_sample.fa', 50, 'seeds/hits.tsv', cols, 'seeds.log'); all_hits = 'hits.tsv'
+        else:
+            # a sample sequence is a whole chromosome: the masking estimate (mask_share.py) reads every hit, and the
+            # seed picking the first 50 per record and sequence, as rmb_ava.sh would have kept them (best first)
+            self.search('library.fa', 'depth_sample.fa', 10 ** 9, 'seeds/hits_all.tsv', cols, 'seeds.log'); all_hits = 'hits_all.tsv'
+            with open(self.path('seeds', 'hits_all.tsv')) as fi, open(self.path('seeds', 'hits.tsv'), 'w') as fo:
+                cq, seen = None, collections.Counter()
+                for l in fi:
+                    q, sid = l.split('\t', 2)[:2]
+                    if q != cq: cq, seen = q, collections.Counter()
+                    seen[sid] += 1
+                    if seen[sid] <= 50: fo.write(l)
         hits = {}
         for l in open(self.path('seeds', 'hits.tsv')):
             q, sid, ss, se, bits = l.rstrip('\n').split('\t')
@@ -677,9 +761,6 @@ class Run:
                 if len(took) == a.seed_copies: break
             pick[r] = took
             for sid, lo, hi in took: want.setdefault(sid, []).append((lo, hi))
-        # only a sample of the genome's windows names them <sequence>_<0-based start>; the whole genome and a
-        # --sample-file keep their own names (sample.txt of older runs has no kind: a symlink is the genome)
-        kind = self.params().get('kind', 'genome' if os.path.islink(self.path('depth_sample.fa')) else 'windows')
         def where(sid, lo, hi):
             m = re.match(r'^(.*)_(\d+)$', sid) if kind == 'windows' else None
             return f'{m.group(1)}:{int(m.group(2)) + lo}-{int(m.group(2)) + hi}_+' if m else f'{sid}:{lo}-{hi}_+'
@@ -738,7 +819,8 @@ class Run:
             for i in range(len(recs)):
                 with open(self.path('seeds', f'{i}.stk')) as fh: shutil.copyfileobj(fh, fo)
                 os.remove(self.path('seeds', f'{i}.stk'))
-        self.log(f'  {len(recs)} seed alignments: {sum(1 for n in rows if n)} from genome copies ({sum(rows)} rows), '
+        self.log(f'  {len(recs)} seed alignments: {sum(1 for r, n in zip(recs, rows) if n and r not in lone)} from genome copies '
+                 f'({sum(n for r, n in zip(recs, rows) if r not in lone)} rows), '
                  f'{len(lone)} from the origin element alone, {sum(1 for n in rows if not n)} one-row')
         if failed:
             self.log(f'  warning: te-composer failed on {len(failed)} record(s), left as one-row alignments ({", ".join(failed[:5])}'
@@ -746,7 +828,7 @@ class Run:
         # report only: each record's estimated share of the genome masked, from the same hits (families.tsv
         # est_genome_pct); a record at or above --mask-warn percent is named in the log, nothing is changed
         p = self.params()
-        self.py('mask_share.py', os.path.join('seeds', 'hits.tsv'), 'families.tsv', p['scale'], p['genome_mb'],
+        self.py('mask_share.py', os.path.join('seeds', all_hits), 'families.tsv', p['scale'], p['genome_mb'],
                 '--warn', a.mask_warn, log='seeds.log', stdout='mask_share.txt')
         ms = open(self.path('mask_share.txt')).read().strip()
         self.log('  ' + ms, 'warn' if ms.startswith('WARNING') else 'detail')
@@ -763,10 +845,14 @@ class Run:
 
     def run(self):
         a = self.a
+        # step 1 runs only without --sufr (or an index found beside the genome); its marker means work/genome.sufr is
+        # there, so one left by a run that stopped and whose index was removed since is dropped while step 2 is still to run
         if a.sufr_index:
-            self.sufr = os.path.abspath(a.sufr_index); open(self.done_path('index'), 'w').close()
+            self.sufr = os.path.abspath(a.sufr_index)
         else:
             self.sufr = self.path('genome.sufr')
+            if not os.path.exists(self.sufr) and not os.path.exists(self.done_path('ltr-forage')) and os.path.exists(self.done_path('index')):
+                os.remove(self.done_path('index'))
         t0 = time.time()
         with open(os.path.join(self.top, 'run.log'), 'a') as fh: fh.write(f'# {time.strftime("%Y-%m-%d %H:%M:%S")}\n')
         self.log('ltr_library.py ' + ' '.join(sys.argv[1:]), 'user')
@@ -778,17 +864,21 @@ class Run:
                            ('mmseqs', a.mmseqs, 'version'), ('te-composer', a.te_composer, '--version'), ('sufr', a.sufr, '--version')):
             if p: self.log(f'  {k}: {p} ({tool_version(p, flag)})')
         self.step('sample', '0 depth sample', self.sample)
-        self.step('index', '1 index (sufr)', self.index)
+        if not a.sufr_index: self.step('index', '1 index (sufr)', self.index)
         self.step('ltr-forage', '1-11 ltr-forage', self.ltr_forage)
         self.step('polya-family', '11b poly-A family veto', self.polya_family)
         if os.path.getsize(self.path('lib.fa')) == 0:
             # nothing kept: an empty library is the result, not an error in a later step
             for f in ('library.fa', 'library.stk'): open(self.path(f), 'w').close()
-            open(self.path('families.tsv'), 'w').write('family\tnew_name\torigin\tkind\tlen\tstatus\tclass\n')
+            open(self.path('families.tsv'), 'w').write('\t'.join(FAMILIES_COLUMNS) + '\n')
             self.log('Results', 'user')
-            self.log('  ltr-forage kept no element: the library is empty', 'user')
+            self.log('  no element left after ltr-forage' + (' and the poly-A family veto' if a.polya_family else '')
+                     + ': the library is empty', 'user')
             self.finish(t0)
             return
+        if not a.stage_b and not os.path.exists(self.done_path('depth')):
+            # stage A reads lib.fa itself: an earlier --early-tier run's copy without its dropped singletons is undone
+            self.drop_full_copies(restore_lib=True)
         if a.stage_b:
             self.step('precluster', '12 pre-clustering (raw library)', self.precluster)
             self.step('premodels', f'13 consensus representatives (raw clusters >= {a.min_cons})', self.premodels)
@@ -942,6 +1032,9 @@ def main():
                         '(2000 with --early-tier, otherwise off; 0: off)'))
     m.add_argument('--depth-jump-fold', type=float, default=20,
                    help=dev('step 22b drops an LTR model without TSD or TG..CA whose depth rose this many times after the cuts (20; 0: off)'))
+    m.add_argument('--model-satellite-max', type=float, default=0.6, metavar='FRAC',
+                   help=dev('step 22b drops a record at least this share of which is covered by runs of three or more tandem '
+                        'copies at one period, as ltr-forage --satellite-max does for an element (0.6; above 1: off)'))
     m.add_argument('--model-depth-ratio', type=float, default=5,
                    help=dev('step 22b cuts an exemplar model where depth is at least this many times its median (5)'))
     m.add_argument('--word', type=int, default=16, help=dev('rmblastn seed word for the library all-vs-all (16; 12 gave the same '

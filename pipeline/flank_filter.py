@@ -6,7 +6,7 @@ usage: flank_filter.py write <clusters.json> <genome.fa> <flanks.fa> [--flank 10
        flank_filter.py bins  <clusters.json> <flanks.fa> <bin dir> [--bin-elements 1000]
        flank_filter.py score <clusters.json> <flanks.tsv> <sd_clusters.tsv> [--min-len 300] [--min-id 80]
 
-write: the --flank bp left and right of every element in a cluster of >= 2 elements (needs <genome.fa>.fai;
+write: the --flank bp left and right of every element in a cluster of >= 2 elements (reads <genome.fa>.fai when it is newer than the genome, else builds an index, records.fasta_index;
        written if missing).  Search flanks.fa against itself (rmblastn) between the two calls.
 bins:  split flanks.fa into files of whole clusters (about --bin-elements elements each) and one side,
        <bin dir>/b<N>.<L|R>.fa, each searched against itself.  score reads only same-cluster, same-side pairs,
@@ -26,25 +26,9 @@ curated LTR annotation (one 19-copy tandem array of a 13.5 kb block, flanks 99.6
 Flanks are compared same side to same side, so a block duplicated in inverted orientation (its left flank
 the reverse complement of the other copy's right flank) is not flagged; none has been seen.
 """
-import argparse, collections, itertools, json, os
-
-
-def fai(genome):
-    path = genome + '.fai'
-    if not os.path.exists(path):
-        with open(genome, 'rb') as fh, open(path, 'w') as out:
-            name = None; off = length = lb = lw = 0
-            pos = 0
-            for line in fh:
-                if line.startswith(b'>'):
-                    if name: out.write(f'{name}\t{length}\t{off}\t{lb}\t{lw}\n')
-                    name = line[1:].split()[0].decode(); length = lb = lw = 0; off = pos + len(line)
-                elif name:
-                    if lb == 0: lb, lw = len(line.rstrip(b'\r\n')), len(line)
-                    length += len(line.rstrip(b'\r\n'))
-                pos += len(line)
-            if name: out.write(f'{name}\t{length}\t{off}\t{lb}\t{lw}\n')
-    return {l.split()[0]: list(map(int, l.split()[1:5])) for l in open(path)}
+import argparse, collections, itertools, json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from records import fasta_index
 
 
 def main():
@@ -62,7 +46,7 @@ def main():
     multi = {c: v for c, v in mem.items() if len(v) > 1}
 
     if a.mode == 'write':
-        idx = fai(a.a); fa = open(a.a, 'rb')
+        idx = fasta_index(a.a); fa = open(a.a, 'rb')
         def get(s, x, y):
             L, off, lb, lw = idx[s]; x = max(1, x); y = min(L, y)
             if y < x: return ''

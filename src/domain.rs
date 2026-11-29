@@ -396,6 +396,8 @@ pub fn search(nail: &Nail, hmm: &Path, seqs: &[Option<&[u8]>], num_targets: usiz
     // row per (frame, profile) pair
     let order: HashMap<&str, usize> = profiles.iter().enumerate().map(|(i, (a, _))| (a.as_str(), i)).collect();
     let mut hits: Vec<Vec<(usize, DomainHit)>> = vec![Vec::new(); seqs.len()];
+    // on a bad table the error names the scratch directory, which is kept
+    let parsed = (|| -> Result<()> {
     for line in std::fs::read_to_string(&tbl).with_context(|| format!("reading {}", tbl.display()))?.lines() {
         if line.starts_with('#') || line.trim().is_empty() {
             continue;
@@ -430,6 +432,9 @@ pub fn search(nail: &Nail, hmm: &Path, seqs: &[Option<&[u8]>], num_targets: usiz
         let (start, end) = if fi < 3 { (a, b) } else { (len - b, len - a) };
         hits[idx].push((rank, DomainHit { accession, name, frame: fi, bits: f[6].parse()?, e_value: e, start, end }));
     }
+    Ok(())
+    })();
+    parsed.with_context(|| format!("reading the nail table {}; work files kept in {}", tbl.display(), nail.work.display()))?;
     for (c, mut h) in calls.iter_mut().zip(hits) {
         if let Some(c) = c {
             h.sort_by_key(|(rank, d)| (d.frame, *rank));

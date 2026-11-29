@@ -54,3 +54,40 @@ def element_lookup(elements, tsv=None):
             i -= 1
         return best[2] if best else None
     return lookup
+
+
+def fasta_index(genome, cache=None):
+    """{sequence name: [length, offset of its first base, bases per line, bytes per line]} for random access into
+    an uncompressed FASTA file (samtools faidx's .fai columns 2-5).  Read from <genome>.fai when it is newer than
+    the genome; else from `cache` (default: the GENOME_FAI environment variable, which ltr_library.py points into
+    its work directory) when that is newer, else built and written there (only kept in memory without one).
+    Nothing is written beside the genome.  Raises ValueError when a sequence's lines are not all the same width
+    (all but its last), which byte offsets cannot address."""
+    def fresh(p):
+        return p and os.path.exists(p) and os.path.getmtime(p) >= os.path.getmtime(genome)
+    cache = cache or os.environ.get('GENOME_FAI')
+    for p in (genome + '.fai', cache):
+        if fresh(p):
+            return {l.split('\t')[0]: [int(x) for x in l.split('\t')[1:5]] for l in open(p) if l.strip()}
+    rows, name, pos, short = [], None, 0, False
+    with open(genome, 'rb') as fh:
+        for line in fh:
+            if line.startswith(b'>'):
+                name = line[1:].split()[0].decode(); rows.append([name, 0, pos + len(line), 0, 0]); short = False
+            elif name is not None:
+                r, n = rows[-1], len(line.rstrip(b'\r\n'))
+                if r[3] == 0: r[3], r[4] = n, len(line)
+                elif short or n > r[3] or (n == r[3] and len(line) != r[4]):
+                    # a line after a shorter one, or a longer line than the first: not one width
+                    if n: raise ValueError(f'{genome}: the lines of sequence {name} are not all the same width; '
+                                           f'rewrite the file with one width (e.g. seqkit seq -w 60)')
+                if n < r[3]: short = True
+                r[1] += n
+            pos += len(line)
+    idx = {r[0]: r[1:] for r in rows}
+    if cache:
+        tmp = f'{cache}.{os.getpid()}'
+        with open(tmp, 'w') as out:
+            for r in rows: out.write('\t'.join(map(str, r)) + '\n')
+        os.replace(tmp, cache)
+    return idx

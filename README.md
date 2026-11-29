@@ -56,8 +56,8 @@ Each [release](https://github.com/Dfam-consortium/ltr-forage/releases) has an
 archive for Linux (x86_64) and macOS (Apple Silicon):
 
 ```bash
-tar -xzf ltr-forage-0.1.0-x86_64-unknown-linux-gnu.tar.gz
-export PATH=$PWD/ltr-forage-0.1.0/bin:$PATH          # tcsh: set path = ($cwd/ltr-forage-0.1.0/bin $path)
+tar -xzf ltr-forage-0.2.0-x86_64-unknown-linux-gnu.tar.gz
+export PATH=$PWD/ltr-forage-0.2.0/bin:$PATH          # tcsh: set path = ($cwd/ltr-forage-0.2.0/bin $path)
 ltr-forage --version
 ```
 
@@ -80,7 +80,7 @@ For `ltr-forage`:
 
 For the library driver, `ltr_library.py`, also:
 
-- Python ≥ 3.8 with numpy.
+- Python ≥ 3.9 with numpy.
 - The Rust port of RMBlast, `rmblastn` ≥ 3.0.9
   ([Dfam-consortium/rmblast](https://github.com/Dfam-consortium/rmblast)); 3.0.11
   or later is recommended.  NCBI's C++ `rmblastn` does not take the options the
@@ -281,6 +281,11 @@ ltr-forage --trna-scan <FASTA>
 | `-v`, `--log FILE` | | Print every step's numbers / also write them to FILE |
 | `-m`, `-l`, `-L`, `-d`, `-D`, `-s` | 30, 100, 1000, 1000, 15000, 85 | LTRharvest's seed length, LTR length range, LTR distance range and similarity |
 
+`-l`, `-L`, `-d`, `-D` and `-s` bound the X-drop candidate, as in LTRharvest.
+The ends are then re-extended and not tested again, so a reported element can
+fall outside them: its `identity` column counts every gap column as a
+difference and can be well below `-s`.
+
 Before loading the index, ltr-forage checks its programs, the profile file and
 the output paths, and reports every problem at once.
 
@@ -363,10 +368,11 @@ decision used, so a call can be checked rather than inferred.  Coordinates are
 | `dom_best_e`, `dom_hits` | Best E-value, and every hit as `accession:E-value:frame` (`aa1`..`aa3` forward, `rev_aa1`..`rev_aa3` reverse) |
 | `ltr_dom_hits` | Polyprotein-domain hits inside the LTRs themselves |
 | `lltr_self_cov`, `rltr_self_cov` | Fraction of each LTR that aligns to itself off the diagonal: 1.00 for a satellite or an Alu dimer, 0 for unique sequence |
-| `keep`, `evidence` | 1 when kept, and what decided it: `domain`, `tsdN`, `tgca` (comma separated), a veto (`veto:notLTR`, `veto:mixture`, `veto:tandemF`, `veto:ltrdomainN`, `veto:polyA`) or `none`; `,overlap` when a better overlapping call replaced it.  In the driver's `cand.tsv`, step 11b adds `veto:polyAfamily`, and `rescued` marks elements it keeps again |
+| `keep`, `evidence` | 1 when kept, and what decided it: `domain`, `tsdN`, `tgca` (comma separated), a veto (`veto:notLTR`, `veto:mixture`, `veto:tandemF`, `veto:satelliteF`, `veto:ltrdomainN`, `veto:polyA`) or `none`; `,overlap` when a better overlapping call replaced it.  In the driver's `cand.tsv`, step 11b adds `veto:polyAfamily`, and `rescued` marks elements it keeps again |
 | `pbs_trna`, `pbs_mm12`, `pbs_edist18`, `pbs_strand` | The tRNA(s) whose 3′-terminal 12 nt match the PBS (e.g. `Met(cat)`), the mismatches (0 or 1), the best edit distance of a full 18 nt probe, and the strand (`+` after the left LTR, `-` before the right LTR) |
 | `tsd_mm` | 1 when the TSD is the one-mismatch fallback; it counts as evidence only together with TG..CA ends (tag `tsd5mm1`) |
 | `strand` | The element's coding strand: `dom_strand` when known, else `pbs_strand`; `?` when neither is known or they disagree |
+| `ltr_sat_period`, `ltr_sat_cov` | Satellite test, for the LTR that scores higher: the period, and the share of the LTR covered by runs of three or more tandem copies at it.  0.6 or more is a satellite array called as an LTR (`veto:satellite`); real LTRs with tandem enhancer repeats reach 0.5 |
 
 ### LTRharvest format
 
@@ -443,7 +449,7 @@ the bases the curated LTR annotation covers.  Recovered families are the
 curated LTR and internal models that one library record covers over at least
 80% of their length.  Every row used the same recipe
 (`eval/benchmarks/recipe/compare_libs.sh`) and the same standards.  The first
-six genomes were used for tuning; the other five were not.
+six genomes were used for tuning; the other seven were not.
 
 | Genome | Library | Sensitivity | Precision | Recovered LTR / INT | Time | Peak memory |
 |--------|---------|-------------|-----------|---------------------|------|-------------|
@@ -474,6 +480,12 @@ six genomes were used for tuning; the other five were not.
 | Soybean (held out) | ltr_library.py | 98.73% | 79.72% | 235/251 / 241/250 | 520 min | 33.3 GB |
 | | LTRPipeline | 92.42% | 81.74% | 56/251 / 149/250 | 677 min | 23.8 GB |
 | | HiRepEat | 97.75% | 84.28% | 119/251 / 125/250 | 57 min | 2.7 GB |
+| Maize (held out) | ltr_library.py | 98.35% | 98.55% | 533/788 / 545/667 | 1,964 min | 21.8 GB |
+| | LTRPipeline | 91.70% | 97.87% | 149/788 / 306/667 | 975 min | 17.9 GB |
+| | HiRepEat | 94.02% | 97.34% | 261/788 / 257/667 | 1,152 min | 17.1 GB |
+| Zebrafish (held out) | ltr_library.py | 63.03% | 81.92% | 282/390 / 281/366 | 314 min | 4.7 GB |
+| | LTRPipeline | 72.29% | 27.05% | 192/390 / 204/366 | 967 min | 14.5 GB |
+| | HiRepEat | 33.41% | 47.94% | 179/390 / 179/366 | 18 min | 1.4 GB |
 | Horse (held out) | ltr_library.py | 23.86% | 92.75% | 31/170 / 14/39 | 66 min | 24.1 GB |
 | | LTRPipeline | 41.22% | 14.67% | 24/170 / 5/39 | 81 min | 19.9 GB |
 | | HiRepEat | 13.79% | 96.38% | 13/170 / 3/39 | 10 min | 2.6 GB |
@@ -483,11 +495,20 @@ six genomes were used for tuning; the other five were not.
 
 How the rows were made:
 
-- **ltr_library.py**: this release's code and defaults (commit d80fbdb), 8
-  threads.  The changes since that commit (output layout, logging, model
-  orientation) do not change what a library masks and were not rescored.  The
-  times leave out the sufr index where it was built beforehand (10 to 28 min
-  on the large genomes); horse's includes it.
+- **ltr_library.py**: driver defaults, 8 threads.  Maize and zebrafish ran
+  the current code (0.2.0 with the changes under Unreleased in the
+  CHANGELOG); the record-level satellite check was applied to their finished
+  libraries and they were scored again (it runs before step 23, which only
+  groups and names records, so the masking is the same).  The other genomes
+  ran commit d80fbdb and were not rescored.  Of the changes since that
+  commit, three change the calls.  A one-mismatch TSD now counts toward
+  resolving an overlap only with TG..CA ends: rerun on rice it rejects 12 of
+  11,786 candidates, changes 5 of 929 records and gives 93.60% / 98.42% with
+  the same recovered families.  The satellite tests, on elements and on
+  records, change no element kept on the other genomes and no record in
+  their libraries.  The times leave out the sufr index where
+  it was built beforehand (10 to 28 min on the large genomes); horse's,
+  maize's and zebrafish's include it.
 - **LTRPipeline**: RepeatModeler 2.0.9's, `-threads 8`, from the Dfam TETools
   image (digest `af5f0716b49fa6421548f389f2d7930a76de413ba85e5fe3d4ab5972aa294603`;
   GenomeTools 1.6.4, LTR_retriever 2.9.0, RepeatMasker 4.2.6).  Its times
@@ -518,7 +539,15 @@ What the numbers do not show:
   and rodents; other SINE- and LINE-rich genomes are untested.  On opossum one
   record (`fam0251_v1_LTR`, an L1 fragment between two direct copies read as
   LTRs) makes 37% of the false-positive bases.  Read the large-record warning in `run.log`
-  (`--mask-warn`) before using a library.
+  (`--mask-warn`) before using a library; its estimate, from a depth sample,
+  can run two to three times low on the largest records.
+- **Zebrafish.**  Before the satellite tests, one record (a Gypsy model whose
+  3.3 kb LTR is BRSATI satellite) masked 34 Mb of satellite and gave 64.39% /
+  53.64%; the large-record warning missed it.  Of the false-positive bases
+  left, two families (`fam0185`, `fam0254`) make 70%: Helitron and satellite
+  sequence in composite regions, not tandem arrays.  The standard, Dfam's
+  curated families, files DIRS and Ngaro elements under LTR; they make up 38%
+  of zebrafish's LTR-class bases and lower every tool's sensitivity.
 
 Comparisons from the development of the driver are in
 [docs/accuracy-history.md](docs/accuracy-history.md).
@@ -534,6 +563,8 @@ Comparisons from the development of the driver are in
   (see the opossum note under [Accuracy](#accuracy)).
 - **The poly-A rule vetoes some real elements** (seen on soybean and maize).
 - **nail and MMseqs2 miss some strong domain hits** on large target sets.
+- **Repeats that start under the tandem mask** in either copy are dropped
+  from the seed search rather than cut at the mask's edge.
 - **ltr-forage's PPT columns** are computed on the plus strand only, so for
   minus-strand elements they describe the wrong side; the evidence page
   computes the PPT on the coding strand.

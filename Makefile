@@ -28,10 +28,17 @@ MANIFEST  = Cargo.toml
 # Shipped files are listed by name or pattern, so that a working note dropped into the tree does not end up
 # in a release by accident.
 DOCS      = README.md CHANGELOG.md LICENSE
+# In a git checkout only tracked files match the patterns; from an unpacked source tree, every file does.
+TRACKED  := $(shell git ls-files pipeline data/matrices 2>/dev/null)
+ifneq ($(strip $(TRACKED)),)
+PIPELINE  = $(filter pipeline/%.py pipeline/%.sh,$(TRACKED)) pipeline/evidence_template.html
+MATRICES  = $(filter data/matrices/%,$(TRACKED))
+else
 PIPELINE  = $(wildcard pipeline/*.py pipeline/*.sh) pipeline/evidence_template.html
+MATRICES  = $(wildcard data/matrices/*)
+endif
 DATA      = data/TEdomains.hmm data/TEfam.hmm
 DOMAINS   = data/domains/README.md data/domains/profiles.tsv data/domains/build_domains.py
-MATRICES  = $(wildcard data/matrices/*)
 EXAMPLES  = examples/ath_chr4.fa.gz examples/README.md
 
 # The version of record: [package] version in Cargo.toml.
@@ -80,6 +87,7 @@ uninstall:
 # DESTDIR if given (the release workflow passes one), else ./stage.  It never installs into PREFIX itself.
 DIST_DESTDIR = $(if $(DESTDIR),$(DESTDIR),$(CURDIR)/stage)
 dist: build
+	$(if $(DESTDIR),,rm -rf $(CURDIR)/stage)
 	$(MAKE) install DESTDIR=$(DIST_DESTDIR)
 	tar -C $(DIST_DESTDIR)$(PREFIX) -czf $(NAME)-$(VERSION).tar.gz $(NAME)-$(VERSION)
 	@echo "Wrote $(NAME)-$(VERSION).tar.gz (staged in $(DIST_DESTDIR)$(PREFIX))"

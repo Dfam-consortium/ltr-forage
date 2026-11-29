@@ -4,7 +4,7 @@
 usage: mask_share.py <seeds/hits.tsv> <families.tsv> <scale> <genome_mb> [--warn PCT]
 
 Step 23b's search of library.fa against the depth sample (seeds/hits.tsv: qseqid sseqid sstart send bitscore,
-at most 50 HSPs per record and sample window) is read as a masking run: each sample base goes to the
+at most 50 HSPs per record and sample window; every HSP, hits_all.tsv, when the sample is whole sequences) is read as a masking run: each sample base goes to the
 best-scoring hit over it, as RepeatMasker's competition would give it, and each record's bases are divided by
 the sample's fraction of the genome (<scale>).  families.tsv gets the column est_genome_pct; records at or
 above --warn (2.0) percent of the non-N genome are listed in the log line.  Nothing is dropped or changed.
@@ -38,8 +38,8 @@ for hs in by.values():
     for i, c in zip(*np.unique(own[own >= 0], return_counts=True)): mass[names[i]] += int(c)
 pct = {r: 100 * m / a.scale / (a.genome_mb * 1e6) for r, m in mass.items()}
 
-rows = list(csv.DictReader(open(a.families), delimiter='\t'))
-fields = list(rows[0].keys()) if rows else ['family', 'new_name', 'origin', 'kind', 'len', 'status', 'class']
+rd = csv.DictReader(open(a.families), delimiter='\t'); rows = list(rd)
+fields = list(rd.fieldnames or ['family', 'new_name', 'origin', 'kind', 'len', 'status', 'class'])
 if 'est_genome_pct' not in fields: fields.append('est_genome_pct')
 tmp = a.families + '.tmp'
 with open(tmp, 'w', newline='') as fo:

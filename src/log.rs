@@ -8,7 +8,15 @@ use std::sync::{Mutex, OnceLock};
 
 struct Log {
     verbose: bool,
-    file: Option<Mutex<std::fs::File>>,
+    file: Mutex<LogFile>,
+}
+
+/// The --log file is created only by `open_file`, once the run has passed its start-up checks, so a run
+/// that cannot start leaves an earlier log in place; the lines written before that are held until then.
+enum LogFile {
+    No,
+    Pending(String, Vec<String>),
+    Open(std::fs::File),
 }
 
 static LOG: OnceLock<Log> = OnceLock::new();
@@ -26,12 +34,24 @@ pub enum Level {
 /// Set the screen level and the log file; before this (or without it) every line goes to the screen.
 pub fn init(verbose: bool, file: Option<&str>) -> anyhow::Result<()> {
     let file = match file {
-        Some(p) => Some(Mutex::new(
-            std::fs::File::create(p).map_err(|e| anyhow::anyhow!("cannot create --log {}: {}", p, e))?,
-        )),
-        None => None,
+        Some(p) => LogFile::Pending(p.to_string(), Vec::new()),
+        None => LogFile::No,
     };
-    LOG.set(Log { verbose, file }).map_err(|_| anyhow::anyhow!("the log was set up twice"))
+    LOG.set(Log { verbose, file: Mutex::new(file) }).map_err(|_| anyhow::anyhow!("the log was set up twice"))
+}
+
+/// Create the --log file (if one was given) and write the lines held so far.
+pub fn open_file() -> anyhow::Result<()> {
+    let Some(log) = LOG.get() else { return Ok(()) };
+    let mut g = log.file.lock().map_err(|_| anyhow::anyhow!("the log is poisoned"))?;
+    if let LogFile::Pending(p, lines) = &*g {
+        let mut f = std::fs::File::create(p).map_err(|e| anyhow::anyhow!("cannot create --log {}: {}", p, e))?;
+        for l in lines {
+            writeln!(f, "{}", l)?;
+        }
+        *g = LogFile::Open(f);
+    }
+    Ok(())
 }
 
 /// The local wall-clock time as `[HH:MM:SS]`.
@@ -53,9 +73,13 @@ pub fn write(level: Level, msg: &str) {
             if level != Level::Detail || log.verbose {
                 eprintln!("{}", line);
             }
-            if let Some(f) = &log.file {
-                if let Ok(mut f) = f.lock() {
-                    let _ = writeln!(f, "{}", line);
+            if let Ok(mut g) = log.file.lock() {
+                match &mut *g {
+                    LogFile::No => {}
+                    LogFile::Pending(_, lines) => lines.push(line),
+                    LogFile::Open(f) => {
+                        let _ = writeln!(f, "{}", line);
+                    }
                 }
             }
         }

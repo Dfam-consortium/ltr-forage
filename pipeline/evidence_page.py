@@ -23,6 +23,8 @@ pipeline/rmb_ava.sh, and for the 5' vs 3' LTR alignment), nail and MMseqs2.
 """
 import argparse, bisect, collections, csv, json, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from records import fasta_index
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RMB_AVA = os.path.join(HERE, 'rmb_ava.sh')
@@ -46,28 +48,10 @@ def read_fa(p):
 
 
 class Genome:
-    """Random access by a .fai index (written if missing)."""
+    """Random access by the genome's index (records.fasta_index: its .fai when that is newer, else one built)."""
     def __init__(self, path):
-        self.f = open(path, 'rb'); fai = path + '.fai'
-        if not os.path.exists(fai): fai = self.index(path)
-        self.fai = {l.split()[0]: list(map(int, l.split()[1:5])) for l in open(fai)}
-
-    @staticmethod
-    def index(path):
-        out = os.path.join(tempfile.mkdtemp(), 'g.fai'); rows = []; name = None
-        with open(path, 'rb') as f:
-            off = 0
-            for line in f:
-                if line.startswith(b'>'):
-                    name = line[1:].split()[0].decode(); rows.append([name, 0, off + len(line), 0, 0])
-                elif name:
-                    r = rows[-1]
-                    if r[3] == 0: r[3], r[4] = len(line.rstrip(b'\r\n')), len(line)
-                    r[1] += len(line.rstrip(b'\r\n'))
-                off += len(line)
-        with open(out, 'w') as fh:
-            for r in rows: fh.write('\t'.join(map(str, r)) + '\n')
-        return out
+        self.f = open(path, 'rb')
+        self.fai = fasta_index(path)
 
     def get(self, c, s, e):   # 1-based inclusive, clipped
         L, off, lb, lB = self.fai[c]; s = max(1, s); e = min(L, e)
@@ -163,7 +147,7 @@ def main():
     ap.add_argument('--families', default='all'); ap.add_argument('--reference'); ap.add_argument('--mask')
     ap.add_argument('--standard'); ap.add_argument('--other', help='NAME=mask.out')
     ap.add_argument('--title'); ap.add_argument('--threads', type=int, default=8)
-    ap.add_argument('--name', help='the run name in the page header (default: the run directory\'s name)')
+    ap.add_argument('--name', help='the run name in the page header (default: the run directory\'s name, or for <outdir>/work the outdir\'s)')
     ap.add_argument('--domain-hmm', default=os.environ.get('HMM', os.path.join(HERE, '..', 'data', 'TEdomains.hmm')))
     ap.add_argument('--work', help='scratch directory (default: <run>/evidence)')
     ap.add_argument('--rmblastn', default=os.environ.get('RMBLASTN', 'rmblastn'), help='the Rust rmblastn')
@@ -284,11 +268,16 @@ def main():
         if missing: print('evidence_page: not in this library:', ' '.join(sorted(missing)), file=sys.stderr)
 
     # ---- profile names and reference libraries ---------------------------------------------------
-    hmm_desc, name = {}, None      # accession (no version) -> name, description
+    # accession (no version), or NAME for a profile without one (as ltr-forage reports it) -> name, description
+    hmm_desc, cur = {}, None
     for l in open(a.domain_hmm):
-        if l.startswith('NAME'): name = l.split()[1].split('#')[0]   # <name>#<class> in an annotated file
-        elif l.startswith('ACC'): hmm_desc[l.split()[1].split('.')[0]] = {'name': name, 'desc': ''}; acc = l.split()[1].split('.')[0]
-        elif l.startswith('DESC'): hmm_desc[acc]['desc'] = l[6:].strip().removesuffix('[role=core]').strip()
+        if l.startswith('NAME'): cur = {'name': l.split()[1].split('#')[0], 'acc': None, 'desc': ''}   # <name>#<class> in an annotated file
+        elif cur is None: continue
+        elif l.startswith('ACC'): cur['acc'] = l.split()[1].split('.')[0]
+        elif l.startswith('DESC'):
+            d = l[6:].strip(); cur['desc'] = (d[:-len('[role=core]')] if d.endswith('[role=core]') else d).strip()
+        elif l.startswith('//'):
+            hmm_desc[cur['acc'] or cur['name']] = {'name': cur['name'], 'desc': cur['desc']}; cur = None
     ref = read_fa(a.reference) if a.reference else {}
     ref_int = {n: s_ for n, s_ in ref.items() if not re.search(r'(_LTR|-LTR|LTR$)', n.split('#')[0])}
     if a.reference:
@@ -459,7 +448,8 @@ def main():
         if x.get('keep') != '1': continue
         n_elem += 1
         if x.get('pbs_trna', '.') not in ('.', ''): pbs_use[x['pbs_trna']] += 1
-    name = a.name or os.path.basename(R)
+    # the run directory's name; for ltr_library.py's <outdir>/work, the outdir's
+    name = a.name or os.path.basename(os.path.dirname(R) if os.path.basename(R) == 'work' else R)
     meta = {'title': a.title or f'LTR family evidence: {name}', 'run': name,
             'genome': os.path.basename(a.genome), 'families_total': len(models), 'shown': len(cases), 'selection': a.families,
             'reference': os.path.basename(a.reference) if a.reference else None, 'totals': totals,

@@ -36,8 +36,8 @@ def main():
     rows = {f"{r['seq']}:{r['elem_start']}..{r['elem_end']}": r
             for r in csv.DictReader(open(cand_path), delimiter='\t') if r['keep'] == '1'}
     element = element_lookup(rows, tsv=cand_path)
-    fams = list(csv.DictReader(open(fam_path), delimiter='\t'))
-    fields = list(fams[0].keys()) if fams else []
+    rd = csv.DictReader(open(fam_path), delimiter='\t'); fams = list(rd)
+    fields = list(rd.fieldnames or [])
     for k in ('orientation', 'flipped'):
         if k not in fields: fields.append(k)
     turn = {}

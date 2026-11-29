@@ -43,6 +43,10 @@ pub struct Evidence<'a> {
     /// LTRs with tandem sub-repeats (LTR12 in human) reach 0.8 to 0.98,
     /// while satellite monomers and Alu dimers reach 1.0.
     pub self_cov: f64,
+    /// The larger of the two LTRs' satellite coverage (see
+    /// `features::satellite_cov`): the share covered by runs of three or
+    /// more tandem copies at one period.
+    pub sat_cov: f64,
     /// LTR-order domain hits found inside either LTR.  An LTR does not
     /// encode the polyprotein; a hit there means the "LTR" is internal
     /// sequence (two adjacent copies of one family called as one element,
@@ -59,7 +63,7 @@ pub struct Decision {
     pub why: String,
 }
 
-pub fn decide(level: KeepLevel, gap_max: Option<f64>, tandem_max: f64, ev: &Evidence) -> Decision {
+pub fn decide(level: KeepLevel, gap_max: Option<f64>, tandem_max: f64, sat_max: f64, ev: &Evidence) -> Decision {
     let mut why = String::new();
     let order = ev.domain.map(|d| d.order.as_str()).unwrap_or(".");
     if order == "notLTR" || order == "mixture" {
@@ -68,6 +72,12 @@ pub fn decide(level: KeepLevel, gap_max: Option<f64>, tandem_max: f64, ev: &Evid
     }
     if ev.self_cov >= tandem_max {
         write!(why, "veto:tandem{:.2}", ev.self_cov).unwrap();
+        return Decision { keep: false, why };
+    }
+    // an LTR that is mostly a satellite array (zebrafish: 3.3 and 7.0 kb "LTRs" of the 186 bp BRSATI kept on a
+    // weak RNase H hit; one masked 34 Mb of satellite as LTR/Gypsy)
+    if ev.sat_cov >= sat_max {
+        write!(why, "veto:satellite{:.2}", ev.sat_cov).unwrap();
         return Decision { keep: false, why };
     }
     if ev.ltr_domain_hits > 0 {
@@ -157,48 +167,58 @@ mod tests {
         let ltr = call("LTR");
         let not = call("notLTR");
         fn ev<'a>(d: Option<&'a DomainCall>, tsd: usize, motif: &'a str) -> Evidence<'a> {
-            Evidence { domain: d, tsd_len: tsd, tsd_mm: 0, motif, gap_frac: None, self_cov: 0.0, ltr_domain_hits: 0, polya: false }
+            Evidence { domain: d, tsd_len: tsd, tsd_mm: 0, motif, gap_frac: None, self_cov: 0.0, sat_cov: 0.0, ltr_domain_hits: 0, polya: false }
         }
-        assert!(decide(KeepLevel::Domain, None, 0.5, &ev(Some(&ltr), 0, "AAAA")).keep);
-        assert!(!decide(KeepLevel::None, None, 0.5, &ev(Some(&not), 6, "TGCA")).keep);
-        assert!(!decide(KeepLevel::Domain, None, 0.5, &ev(None, 6, "TGCA")).keep);
-        assert!(decide(KeepLevel::Standard, None, 0.5, &ev(None, 5, "TGCA")).keep);
-        assert!(decide(KeepLevel::Standard, None, 0.5, &ev(None, 4, "TGCA")).keep);
-        assert!(!decide(KeepLevel::Standard, None, 0.5, &ev(None, 3, "TGCA")).keep);
-        assert!(!decide(KeepLevel::Standard, None, 0.5, &ev(None, 5, "TGAA")).keep);
-        assert!(decide(KeepLevel::Loose, None, 0.5, &ev(None, 5, "TGAA")).keep);
-        assert!(decide(KeepLevel::Loose, None, 0.5, &ev(None, 4, "TGCA")).keep);
-        assert!(!decide(KeepLevel::Loose, None, 0.5, &ev(None, 4, "TGAA")).keep);
-        let d = decide(KeepLevel::Standard, None, 0.5, &ev(Some(&ltr), 5, "TGCA"));
+        assert!(decide(KeepLevel::Domain, None, 0.5, 0.6, &ev(Some(&ltr), 0, "AAAA")).keep);
+        assert!(!decide(KeepLevel::None, None, 0.5, 0.6, &ev(Some(&not), 6, "TGCA")).keep);
+        assert!(!decide(KeepLevel::Domain, None, 0.5, 0.6, &ev(None, 6, "TGCA")).keep);
+        assert!(decide(KeepLevel::Standard, None, 0.5, 0.6, &ev(None, 5, "TGCA")).keep);
+        assert!(decide(KeepLevel::Standard, None, 0.5, 0.6, &ev(None, 4, "TGCA")).keep);
+        assert!(!decide(KeepLevel::Standard, None, 0.5, 0.6, &ev(None, 3, "TGCA")).keep);
+        assert!(!decide(KeepLevel::Standard, None, 0.5, 0.6, &ev(None, 5, "TGAA")).keep);
+        assert!(decide(KeepLevel::Loose, None, 0.5, 0.6, &ev(None, 5, "TGAA")).keep);
+        assert!(decide(KeepLevel::Loose, None, 0.5, 0.6, &ev(None, 4, "TGCA")).keep);
+        assert!(!decide(KeepLevel::Loose, None, 0.5, 0.6, &ev(None, 4, "TGAA")).keep);
+        let d = decide(KeepLevel::Standard, None, 0.5, 0.6, &ev(Some(&ltr), 5, "TGCA"));
         assert!(d.keep);
         assert_eq!(d.why, "domain,tsd5,tgca");
-        assert_eq!(decide(KeepLevel::Standard, None, 0.5, &ev(Some(&not), 0, "TGCA")).why, "veto:notLTR");
+        assert_eq!(decide(KeepLevel::Standard, None, 0.5, 0.6, &ev(Some(&not), 0, "TGCA")).why, "veto:notLTR");
     }
 
     #[test]
     fn tandem_veto() {
         let ltr = call("LTR");
-        let ev = Evidence { domain: Some(&ltr), tsd_len: 6, tsd_mm: 0, motif: "TGCA", gap_frac: None, self_cov: 0.8, ltr_domain_hits: 0, polya: false };
-        let d = decide(KeepLevel::None, None, 0.5, &ev);
+        let ev = Evidence { domain: Some(&ltr), tsd_len: 6, tsd_mm: 0, motif: "TGCA", gap_frac: None, self_cov: 0.8, sat_cov: 0.0, ltr_domain_hits: 0, polya: false };
+        let d = decide(KeepLevel::None, None, 0.5, 0.6, &ev);
         assert!(!d.keep);
         assert_eq!(d.why, "veto:tandem0.80");
-        assert!(decide(KeepLevel::None, None, 0.9, &ev).keep);
+        assert!(decide(KeepLevel::None, None, 0.9, 0.6, &ev).keep);
+    }
+
+    #[test]
+    fn satellite_veto() {
+        let ltr = call("LTR");
+        let mut ev = Evidence { domain: Some(&ltr), tsd_len: 0, tsd_mm: 0, motif: "AATA", gap_frac: None, self_cov: 0.94, sat_cov: 0.81, ltr_domain_hits: 0, polya: false };
+        assert_eq!(decide(KeepLevel::Standard, None, 0.99, 0.6, &ev).why, "veto:satellite0.81");
+        assert!(decide(KeepLevel::Standard, None, 0.99, 1.1, &ev).keep);
+        ev.sat_cov = 0.5;
+        assert!(decide(KeepLevel::Standard, None, 0.99, 0.6, &ev).keep);
     }
 
     #[test]
     fn polya_veto() {
         let ltr = call("LTR");
-        let mut ev = Evidence { domain: Some(&ltr), tsd_len: 0, tsd_mm: 0, motif: "ACAA", gap_frac: None, self_cov: 0.0, ltr_domain_hits: 0, polya: true };
-        assert_eq!(decide(KeepLevel::Standard, None, 0.99, &ev).why, "veto:polyA");
+        let mut ev = Evidence { domain: Some(&ltr), tsd_len: 0, tsd_mm: 0, motif: "ACAA", gap_frac: None, self_cov: 0.0, sat_cov: 0.0, ltr_domain_hits: 0, polya: true };
+        assert_eq!(decide(KeepLevel::Standard, None, 0.99, 0.6, &ev).why, "veto:polyA");
         ev.motif = "TGCA";
-        assert!(decide(KeepLevel::Standard, None, 0.99, &ev).keep);
+        assert!(decide(KeepLevel::Standard, None, 0.99, 0.6, &ev).keep);
     }
 
     #[test]
     fn ltr_domain_veto() {
         let ltr = call("LTR");
-        let ev = Evidence { domain: Some(&ltr), tsd_len: 6, tsd_mm: 0, motif: "TGCA", gap_frac: None, self_cov: 0.0, ltr_domain_hits: 2, polya: false };
-        let d = decide(KeepLevel::None, None, 0.99, &ev);
+        let ev = Evidence { domain: Some(&ltr), tsd_len: 6, tsd_mm: 0, motif: "TGCA", gap_frac: None, self_cov: 0.0, sat_cov: 0.0, ltr_domain_hits: 2, polya: false };
+        let d = decide(KeepLevel::None, None, 0.99, 0.6, &ev);
         assert!(!d.keep);
         assert_eq!(d.why, "veto:ltrdomain2");
     }
@@ -206,11 +226,11 @@ mod tests {
     #[test]
     fn gap_filter_applies_only_when_measured() {
         let ltr = call("LTR");
-        let mut ev = Evidence { domain: Some(&ltr), tsd_len: 0, tsd_mm: 0, motif: "TGCA", gap_frac: Some(0.3), self_cov: 0.0, ltr_domain_hits: 0, polya: false };
-        assert!(!decide(KeepLevel::Domain, Some(0.1), 0.5, &ev).keep);
-        assert!(decide(KeepLevel::Domain, None, 0.5, &ev).keep);
+        let mut ev = Evidence { domain: Some(&ltr), tsd_len: 0, tsd_mm: 0, motif: "TGCA", gap_frac: Some(0.3), self_cov: 0.0, sat_cov: 0.0, ltr_domain_hits: 0, polya: false };
+        assert!(!decide(KeepLevel::Domain, Some(0.1), 0.5, 0.6, &ev).keep);
+        assert!(decide(KeepLevel::Domain, None, 0.5, 0.6, &ev).keep);
         ev.gap_frac = None;
-        assert!(decide(KeepLevel::Domain, Some(0.1), 0.5, &ev).keep);
+        assert!(decide(KeepLevel::Domain, Some(0.1), 0.5, 0.6, &ev).keep);
     }
 
     #[test]

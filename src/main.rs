@@ -258,6 +258,13 @@ struct Args {
     #[arg(long, default_value_t = 0.99, value_name = "FRAC", hide = true)]
     tandem_max: f64,
 
+    /// Reject a candidate when runs of three or more tandem copies at one
+    /// period cover at least this fraction of either LTR (a satellite array
+    /// called as an LTR; real LTRs with tandem enhancer repeats reach 0.5);
+    /// values above 1 disable the check
+    #[arg(long, default_value_t = 0.6, value_name = "FRAC", hide = true)]
+    satellite_max: f64,
+
     /// Do not reject candidates whose two LTRs both end in a poly-A tail
     /// without the TG..CA termini (non-LTR retroposon 3' ends)
     #[arg(long, default_value_t = false, hide = true)]
@@ -410,7 +417,7 @@ fn writable(dir: &std::path::Path) -> bool {
 const NOT_IN_LTRHARVEST: &[&str] = &[
     "dedup_tol", "reextend_ltr_max", "reextend_vicinity", "reextend_first", "reextend_first_margin", "trim_window",
     "trim_matches", "internal_stats", "domain_hmm", "no_domains", "domain_evalue", "domain_z", "domain_flank", "nail", "mmseqs",
-    "temp_dir", "keep_coding_ltrs", "keep", "internal_gap_max", "tandem_max", "no_polya_veto", "domain_search_vetoed",
+    "temp_dir", "keep_coding_ltrs", "keep", "internal_gap_max", "tandem_max", "satellite_max", "no_polya_veto", "domain_search_vetoed",
     "no_pbs_trna", "pbs_domain_strand", "trna_intron_max",
 ];
 
@@ -437,10 +444,12 @@ fn setup(args: &Args, given: &dyn Fn(&str) -> bool) -> Result<Setup> {
     }
     if args.dist_min > args.dist_max { bad.push(format!("--dist-min {} is above --dist-max {}", args.dist_min, args.dist_max)); }
     if args.vicinity == Some(0) { bad.push("--vicinity must be at least 1".into()); }
-    if let (Some(a), Some(b)) = (args.mintsd, args.maxtsd) {
-        if a > b { bad.push(format!("--mintsd {} is above --maxtsd {}", a, b)); }
-    }
-    if !(0.0..=1.0).contains(&args.tandem_max) { bad.push(format!("--tandem-max {} must be a fraction, 0 to 1", args.tandem_max)); }
+    // compared with the other's default when only one is given (the defaults are applied in run())
+    let (mintsd, maxtsd) = (args.mintsd.unwrap_or(4), args.maxtsd.unwrap_or(20));
+    if mintsd > maxtsd { bad.push(format!("--mintsd {} is above --maxtsd {}", mintsd, maxtsd)); }
+    // above 1 turns the check off (no LTR covers more than all of itself)
+    if !(args.tandem_max >= 0.0) { bad.push(format!("--tandem-max {} must be a fraction, 0 or more (above 1 turns the check off)", args.tandem_max)); }
+    if !(args.satellite_max >= 0.0) { bad.push(format!("--satellite-max {} must be a fraction, 0 or more (above 1 turns the check off)", args.satellite_max)); }
     if args.trim_window == 0 || args.trim_matches > args.trim_window {
         bad.push(format!("--trim-matches {} of --trim-window {}: the window must be at least 1 and hold the matches", args.trim_matches, args.trim_window));
     }
@@ -615,12 +624,24 @@ fn index_problem(path: &str, ltrharvest: bool) -> Option<String> {
         Err(e) => return Some(format!("cannot open the index {}: {}", path, e)),
     };
     let h = sa.header();
+    // an index sorted on a spaced seed (sufr create --seed-mask) is not ordered by the full suffix
+    if h.seed_mask().is_some() {
+        return Some(format!("{} was built with a spaced seed (sufr create --seed-mask), which the seed search cannot read; {}", path, rebuild));
+    }
     if !h.has_lcp() {
         return Some(format!("{} has no LCP array, which the seed search reads; {}", path, rebuild));
     }
     // Lowercase bases would not match their uppercase copies.  LTRharvest mode reads what it is given.
     if h.soft_mask == SoftMask::Preserve && !ltrharvest {
         return Some(format!("{} keeps the genome's lowercase bases (sufr create --soft-mask preserve); {}", path, rebuild));
+    }
+    // output rows and --mask-bed lines name a sequence by the first word of its FASTA header
+    let mut seen = std::collections::HashSet::new();
+    for n in &h.sequence_names {
+        let w = n.split_whitespace().next().unwrap_or("");
+        if !seen.insert(w) {
+            return Some(format!("{}: two sequences are named '{}' (the first word of the FASTA header names a sequence); rename one and rebuild the index", path, w));
+        }
     }
     None
 }
@@ -723,7 +744,7 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
         }
         if args.fastan_only {
             log_user!("done: {:.1} min", t_start.elapsed().as_secs_f64() / 60.0);
-            std::process::exit(0);
+            return Ok(());
         }
         extra.extend(arrays.iter().map(|a| (seq_starts[a.seq] + a.bbeg, seq_starts[a.seq] + a.aend)));
     }
@@ -1054,16 +1075,28 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
             })
             .collect()
     };
+    // satellite coverage of the two LTRs: (period, coverage) of the LTR that scores higher
+    let sat_cov: Vec<(usize, f64)> = final_coords
+        .par_iter()
+        .map(|&(l1s, l1e, l2s, l2e)| {
+            let a = features::satellite_cov(&text[l1s..=l1e]);
+            let b = features::satellite_cov(&text[l2s..=l2e]);
+            if b.1 > a.1 { b } else { a }
+        })
+        .collect();
     log_detail!(
-        "[8a self-alignment] {} candidate(s) with an LTR at least {:.0}% self-repeat ({} elapsed)",
+        "[8a self-alignment] {} candidate(s) with an LTR at least {:.0}% self-repeat, {} with an LTR at least {:.0}% satellite ({} elapsed)",
         self_cov.iter().filter(|(a, b)| a.max(*b) >= args.tandem_max).count(),
         100.0 * args.tandem_max,
+        sat_cov.iter().filter(|s| s.1 >= args.satellite_max).count(),
+        100.0 * args.satellite_max,
         el(&t_start),
     );
 
     let skip_domains: Vec<bool> = self_cov
         .iter()
-        .map(|(a, b)| !args.domain_search_vetoed && a.max(*b) >= args.tandem_max)
+        .zip(sat_cov.iter())
+        .map(|((a, b), s)| !args.domain_search_vetoed && (a.max(*b) >= args.tandem_max || s.1 >= args.satellite_max))
         .collect();
 
     // ---- 8b: protein-domain search ----
@@ -1145,7 +1178,8 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
         let n_calls: usize = calls.iter().map(|c| c.len()).sum();
         let all: Vec<trna::TrnaCall> = calls.iter().flatten().cloned().collect();
         let probes = pbs::Probes::from_calls(&all);
-        let out: Vec<(Option<pbs::PbsHit>, Option<usize>)> = surviving
+        // --trna-out alone (with --no-pbs-trna) writes the tRNA genes and leaves the PBS columns empty
+        let out: Vec<(Option<pbs::PbsHit>, Option<usize>)> = if !want_pbs { vec![(None, None); surviving.len()] } else { surviving
             .par_iter()
             .zip(final_coords.par_iter())
             .zip(domain_calls.par_iter())
@@ -1155,7 +1189,7 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
                 let strand = if args.pbs_domain_strand { dc.as_ref().map(|d| d.strand.as_str()).unwrap_or("?") } else { "?" };
                 probes.annotate(text, l1e, l2s, lo, hi, strand)
             })
-            .collect();
+            .collect() };
         log_detail!(
             "[8c tRNA → PBS] {} tRNA gene(s), {} PBS probe(s) ({}); {} candidate(s) with a 12-nt PBS, {} exact ({} elapsed)",
             n_calls, probes.len(), el(&t0),
@@ -1211,19 +1245,21 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
         .zip(domain_calls.iter())
         .zip(internal_stats.iter())
         .zip(self_cov.iter())
+        .zip(sat_cov.iter())
         .zip(ltr_domain_hits.iter())
-        .map(|(((((tsd, motif, polya), dc), ist), &(sc_l, sc_r)), ldh)| {
+        .map(|((((((tsd, motif, polya), dc), ist), &(sc_l, sc_r)), &(_, sat)), ldh)| {
             decide::decide(
                 args.keep,
                 args.internal_gap_max,
                 args.tandem_max,
-                &decide::Evidence { domain: dc.as_ref(), tsd_len: tsd.len, tsd_mm: tsd.mismatches, motif, gap_frac: ist.as_ref().map(|s| s.gap_frac), self_cov: sc_l.max(sc_r), ltr_domain_hits: ldh.iter().filter(|h| domain::is_core(h)).count(), polya: *polya && !args.no_polya_veto },
+                args.satellite_max,
+                &decide::Evidence { domain: dc.as_ref(), tsd_len: tsd.len, tsd_mm: tsd.mismatches, motif, gap_frac: ist.as_ref().map(|s| s.gap_frac), self_cov: sc_l.max(sc_r), sat_cov: sat, ltr_domain_hits: ldh.iter().filter(|h| domain::is_core(h)).count(), polya: *polya && !args.no_polya_veto },
             )
         })
         .collect();
     let kept = decisions.iter().filter(|d| d.keep).count();
     let vetoed = decisions.iter().filter(|d| d.why.starts_with("veto:notLTR") || d.why.starts_with("veto:mixture")).count();
-    let tandem = decisions.iter().filter(|d| d.why.starts_with("veto:tandem")).count();
+    let tandem = decisions.iter().filter(|d| d.why.starts_with("veto:tandem") || d.why.starts_with("veto:satellite")).count();
     let coding = decisions.iter().filter(|d| d.why.starts_with("veto:ltrdomain")).count();
     let polya = decisions.iter().filter(|d| d.why.starts_with("veto:polyA")).count();
     log_detail!(
@@ -1235,7 +1271,10 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
         // evidence never blocks one that was kept
         let score = |i: usize| {
             let w = &decisions[i].why;
-            (w.contains("domain") as u8) + (w.contains("tsd") as u8) + (w.contains("tgca") as u8) + (pbs_calls[i].0.is_some() as u8)
+            // a one-mismatch TSD counts only alongside TG..CA, as in decide::decide
+            let tgca = w.contains("tgca");
+            let tsd = w.contains("tsd") && (tgca || !w.contains("mm1"));
+            (w.contains("domain") as u8) + (tsd as u8) + (tgca as u8) + (pbs_calls[i].0.is_some() as u8)
         };
         let mut order: Vec<usize> = (0..decisions.len()).filter(|&i| decisions[i].keep).collect();
         order.sort_by(|&a, &b| score(b).cmp(&score(a)).then(identity[b].partial_cmp(&identity[a]).unwrap()).then(a.cmp(&b)));
@@ -1295,9 +1334,9 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
                  tsd_len\ttsd_seq\ttsd_shift_l\ttsd_shift_r\tmotif\tmotif_class\tppt_purines15\tppt_offset\tpbs_offset\tn_count\txdrop_tsd_len\t\
                  int_tiles\tint_multi_frac\tint_gap_frac\tint_gap_bp\t\
                  dom_order\tdom_superfamily\tdom_strand\tdom_best_e\tdom_hits\tltr_dom_hits\tlltr_self_cov\trltr_self_cov\tkeep\tevidence\t\
-                 pbs_trna\tpbs_mm12\tpbs_edist18\tpbs_strand\ttsd_mm\tdom_pos\tdom_nest\tstrand"
+                 pbs_trna\tpbs_mm12\tpbs_edist18\tpbs_strand\ttsd_mm\tdom_pos\tdom_nest\tstrand\tltr_sat_period\tltr_sat_cov"
             );
-            for (((((((((c, ti), re), ist), dc), dec), &(sc_l, sc_r)), ldh), (pbs_hit, pbs_ed)), strand) in surviving.iter().zip(reext.iter()).zip(internal_stats.iter()).zip(domain_calls.iter()).zip(decisions.iter()).zip(self_cov.iter()).zip(ltr_domain_hits.iter()).zip(pbs_calls.iter()).zip(strands.iter()) {
+            for ((((((((((c, ti), re), ist), dc), dec), &(sc_l, sc_r)), ldh), (pbs_hit, pbs_ed)), strand), &(sat_p, sat_c)) in surviving.iter().zip(reext.iter()).zip(internal_stats.iter()).zip(domain_calls.iter()).zip(decisions.iter()).zip(self_cov.iter()).zip(ltr_domain_hits.iter()).zip(pbs_calls.iter()).zip(strands.iter()).zip(sat_cov.iter()) {
                 let seq_off = seq_starts.get(c.seq_num).copied().unwrap_or(0);
                 let seq_end = seq_last(c.seq_num);
                 let rel1 = |abs: usize| abs - seq_off + 1;
@@ -1343,7 +1382,7 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
                     None => (".".into(), ".".into(), ".".into(), ".".into()),
                 };
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}",
                     name, rel1(l1s), rel1(l2e), l2e - l1s + 1,
                     rel1(l1s), rel1(l1e), l1e - l1s + 1,
                     rel1(l2s), rel1(l2e), l2e - l2s + 1,
@@ -1356,7 +1395,7 @@ fn run(args: &Args, st: &Setup) -> Result<()> {
                     dord, dsf, dstr, dbe, dhits, if ldh.is_empty() { ".".to_string() } else { ldh.join(",") },
                     sc_l, sc_r,
                     dec.keep as u8, dec.why,
-                    pbs_trna, pbs_mm, pbs_ed, pbs_strand, tsd.mismatches, dpos, dnest, strand,
+                    pbs_trna, pbs_mm, pbs_ed, pbs_strand, tsd.mismatches, dpos, dnest, strand, sat_p, sat_c,
                 );
             }
         }
@@ -1551,9 +1590,11 @@ fn main() -> Result<()> {
     log::init(args.verbose, args.log.as_deref())?;
     log_user!("ltr-forage {}", std::env::args().skip(1).collect::<Vec<_>>().join(" "));
     if let Some(fasta) = &args.trna_scan {
+        log::open_file()?;
         return trna_scan_fasta(fasta, &args);
     }
     let given = |id: &str| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
     let st = setup(&args, &given)?;
+    log::open_file()?;
     run(&args, &st)
 }

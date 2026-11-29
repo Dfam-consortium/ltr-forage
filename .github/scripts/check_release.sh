@@ -4,7 +4,8 @@
 #   - the tracked tree has no uncommitted changes,
 #   - Cargo.toml's version equals TAG (if given; a leading v is allowed),
 #   - an existing tag TAG points at HEAD,
-#   - CHANGELOG.md has a section for the version, and
+#   - CHANGELOG.md has a section for the version,
+#   - every release archive README.md names is this version's, and
 #   - each binary in target/release reports exactly "<name> <version> (<HEAD>)".
 # The last check is what would have caught the stale target/release that ran
 # in place of the 2026-11-19 code (built 2026-11-17, same version string).
@@ -32,6 +33,9 @@ fi
 
 bash "$(dirname "$0")/release_notes.sh" "$version" >/dev/null \
     || fail "no CHANGELOG.md section for $version"
+
+stale=$(grep -o 'ltr-forage-[0-9][0-9.]*[0-9]-' README.md | sort -u | grep -v "^ltr-forage-$version-" || true)
+[ -z "$stale" ] || fail "README.md names another version's archive: $stale"
 
 commit=$(git rev-parse --short=7 HEAD)
 for b in "$@"; do

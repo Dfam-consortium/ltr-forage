@@ -164,6 +164,66 @@ pub fn n_count(text: &[u8], start: usize, end: usize) -> usize {
     text[start..=end].iter().filter(|&&c| c == b'N').count()
 }
 
+/// Satellite test for one LTR: the share of it covered by runs of at least
+/// three tandem copies at a single period, and that period.  Exact 12-mer
+/// matches give the candidate periods (the three most frequent distances
+/// between copies of a 12-mer, 12-mers with more than 60 copies skipped as
+/// low complexity); a position counts when its 12-mer recurs one period
+/// later (within 2% or 2 bp) and that copy recurs one period further on.
+/// A satellite array called as an LTR covers 0.6 to 0.9 of it (zebrafish
+/// BRSATI and MOSAT, maize knob and CentC); real LTRs with tandem enhancer
+/// repeats reach 0.5 (gorilla, maize), and a pair of direct repeats scores 0.
+/// The alignment-based `reextend::self_repeat_cov` cannot tell these apart:
+/// it counts any repeated stretch, so real LTRs reach 0.8 to 0.98 on it.
+pub fn satellite_cov(seq: &[u8]) -> (usize, f64) {
+    const K: usize = 12;
+    const MAX_COPIES: usize = 60;
+    if seq.len() < 3 * K {
+        return (0, 0.0);
+    }
+    let mut pos: std::collections::HashMap<&[u8], Vec<usize>> = std::collections::HashMap::new();
+    for i in 0..=seq.len() - K {
+        pos.entry(&seq[i..i + K]).or_default().push(i);
+    }
+    let buckets: Vec<&Vec<usize>> = pos.values().filter(|v| v.len() > 1 && v.len() <= MAX_COPIES).collect();
+    let mut dist: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for v in &buckets {
+        for a in 0..v.len() {
+            for b in a + 1..v.len() {
+                *dist.entry(v[b] - v[a]).or_default() += 1;
+            }
+        }
+    }
+    let mut top: Vec<(usize, usize)> = dist.into_iter().collect();
+    top.sort_unstable_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+    let mut best = (0, 0.0);
+    for &(p, _) in top.iter().take(3) {
+        let tol = (p / 50).max(2);
+        // fwd[i]: the first later copy of i's 12-mer one period on
+        let mut fwd: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for v in &buckets {
+            for a in 0..v.len() {
+                if let Some(&b) = v[a + 1..].iter().find(|&&b| (b - v[a]).abs_diff(p) <= tol) {
+                    fwd.insert(v[a], b);
+                }
+            }
+        }
+        let mut cov = vec![false; seq.len()];
+        for (&i, &j) in &fwd {
+            if let Some(&k) = fwd.get(&j) {
+                for x in [i, j, k] {
+                    cov[x..x + K].iter_mut().for_each(|c| *c = true);
+                }
+            }
+        }
+        let c = cov.iter().filter(|&&c| c).count() as f64 / seq.len() as f64;
+        if c > best.1 {
+            best = (p, c);
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +282,43 @@ mod tests {
         assert!(n >= 13);
         assert!(off < 0);
         assert_eq!(n_count(text, 0, text.len() - 1), 0);
+    }
+
+    /// Deterministic pseudo-random DNA (xorshift), so the tests need no crate.
+    fn dna(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed;
+        (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b"ACGT"[(x % 4) as usize] }).collect()
+    }
+
+    #[test]
+    fn satellite_cov_separates_arrays_from_ltrs() {
+        // ten copies of a 180 bp monomer, each with a few changes: an array
+        let mono = dna(180, 7);
+        let mut arr = Vec::new();
+        for c in 0..10u64 {
+            let mut m = mono.clone();
+            for (k, b) in m.iter_mut().enumerate() {
+                if (k as u64 * 31 + c * 17) % 23 == 0 { *b = b'A'; }
+            }
+            arr.extend(m);
+        }
+        let (p, c) = satellite_cov(&arr);
+        assert_eq!(p, 180);
+        assert!(c > 0.8, "{c}");
+        // unique sequence, and a 75 bp direct repeat (two copies): no satellite
+        assert!(satellite_cov(&dna(600, 3)).1 < 0.05);
+        let mut two = dna(200, 5);
+        let r = dna(75, 9);
+        two.splice(20..20, r.iter().copied());
+        two.splice(150..150, r.iter().copied());
+        assert_eq!(satellite_cov(&two).1, 0.0);
+        // a 500 bp LTR holding three tandem 68 bp copies: a part of it only
+        let mut ltr = dna(500, 11);
+        let e = dna(68, 13);
+        for k in 0..3 { ltr.splice(100 + 68 * k..100 + 68 * k, e.iter().copied()); }
+        let (p, c) = satellite_cov(&ltr);
+        assert_eq!(p, 68);
+        assert!(c > 0.2 && c < 0.5, "{c}");
+        assert_eq!(satellite_cov(b"ACGT"), (0, 0.0));
     }
 }

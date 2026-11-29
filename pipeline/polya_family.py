@@ -52,6 +52,8 @@ lib.fa is rewritten from lib.raw.fa without their records.  polya_family/ holds 
 vetoed.tsv and rescued.tsv."""
 import sys, os, csv, argparse, bisect, random, subprocess, collections
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from records import fasta_index
 ap = argparse.ArgumentParser()
 ap.add_argument('outdir'); ap.add_argument('genome')
 ap.add_argument('--min-depth', type=int, default=10); ap.add_argument('--min-cov', type=float, default=0.5)
@@ -82,8 +84,10 @@ def fetch(want):
     """{(seq, start, end): sequence} for 1-based inclusive regions of the genome, upper case."""
     out = {}; by = collections.defaultdict(list)
     for c, s, e in want: by[c].append((s, e))
-    if os.path.exists(a.genome + '.fai'):
-        fai = {l.split('\t')[0]: [int(x) for x in l.split('\t')[1:5]] for l in open(a.genome + '.fai')}
+    fai = None
+    if os.path.exists(a.genome + '.fai') or os.environ.get('GENOME_FAI'):
+        fai = fasta_index(a.genome)
+    if fai is not None:
         with open(a.genome, 'rb') as fa:
             for c, iv in by.items():
                 ln, off, lb, lw = fai[c]

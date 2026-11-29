@@ -5,13 +5,12 @@
 # word 9, gap 24/6, X-drops 450/112/225, minscore 225; matrix = 20p<GC>g for the genome's GC),
 # except that the port applies mask level 80 itself instead of RepeatMasker's 101 + Perl filter; split into
 # BATCHES query batches run in parallel, against the current library; then excise by hit depth.
-# Env: RMBLASTN (the Rust rmblastn; default: rmblastn on PATH), BATCHES (16), FILTER_JOBS (mask-level filters at a time, 4), THREADS per batch (4; BATCHES x THREADS = cores, as RepeatMasker -pa 16), ROUND1_HITS (reuse for round 1; round 2 then searches the whole library), INCREMENTAL (1), REMAP (0; see below), PREV_RUN (see below), DEPTH_WORD (seed word size, 9 as RepeatMasker).
+# Env: RMBLASTN (the Rust rmblastn; default: rmblastn on PATH), PYTHON (python3), BATCHES (16), FILTER_JOBS (mask-level filters at a time, 4), THREADS per batch (4; BATCHES x THREADS = cores, as RepeatMasker -pa 16), ROUND1_HITS (reuse for round 1; round 2 then searches the whole library), INCREMENTAL (1), REMAP (0; see below), PREV_RUN (see below), DEPTH_WORD (seed word size, 9 as RepeatMasker).
 set -euo pipefail
 lib=$1; sample=$2; out=$3; rounds=$4; scale=$5; matrix=$6; shift 6
 HERE=$(cd "$(dirname "$0")" && pwd)
-# default: the installed release, never a development checkout, which a rebuild swaps mid-run
-# (ltr_library.py always sets RMBLASTN)
 RMB=${RMBLASTN:-rmblastn}   # ltr_library.py always sets RMBLASTN
+PY=${PYTHON:-python3}       # ltr_library.py sets PYTHON to its own interpreter
 B=${BATCHES:-16}; T=${THREADS:-4}
 # a failed batch ends the script: stop the batches still running with it
 trap 'p=$(jobs -p); [ -z "$p" ] || kill $p 2>/dev/null || true' EXIT
@@ -19,7 +18,7 @@ trap 'p=$(jobs -p); [ -z "$p" ] || kill $p 2>/dev/null || true' EXIT
 # (mm10, 2026-10-25: a 16-batch rerun of a 24-batch step 22b counted a third of the sample twice)
 rm -rf "$out/batches"; mkdir -p "$out/batches"; cp "$lib" "$out/round0.fa"
 # split the sample into B batches of whole sequences, balanced by length
-python3 - "$sample" "$out/batches" "$B" <<'PY'
+"$PY" - "$sample" "$out/batches" "$B" <<'PY'
 import sys
 src, d, B = sys.argv[1], sys.argv[2], int(sys.argv[3])
 recs = []; 
@@ -74,7 +73,7 @@ for r in $(seq 1 "$rounds"); do
     if [ "$raw" = 1 ] && [ "$r" -gt 1 ] && [ -n "$ALN" ]; then  # no search: the last round's hits moved onto the cut records
       pids=()
       for i in $(seq 0 $((B-1))); do
-        python3 "$HERE/masklevel.py" remap "$out/cuts$((r-1)).tsv" "$out/batches/raw$i.tsv" 30 225 1 "$matrix" "$out/batches/q$i.fa" "$cur" \
+        "$PY" "$HERE/masklevel.py" remap "$out/cuts$((r-1)).tsv" "$out/batches/raw$i.tsv" 30 225 1 "$matrix" "$out/batches/q$i.fa" "$cur" \
           > "$out/batches/raw$i.next" 2>> "$out/remap$r.log" &
         pids+=($!)
       done
@@ -82,11 +81,11 @@ for r in $(seq 1 "$rounds"); do
       for i in $(seq 0 $((B-1))); do mv "$out/batches/raw$i.next" "$out/batches/raw$i.tsv"; done
     elif [ "$raw" = 1 ]; then  # search the changed records only, carry the rest
       prev="$out/round$((r-2)).fa"; [ "$r" = 1 ] && prev=$prev_db
-      python3 "$HERE/masklevel.py" changed "$prev" "$cur" "$out/batches/changed.fa" 2>&1 | sed "s/^/round $r: /"
+      "$PY" "$HERE/masklevel.py" changed "$prev" "$cur" "$out/batches/changed.fa" 2>&1 | sed "s/^/round $r: /"
       if grep -q '^>' "$out/batches/changed.fa"; then run_batches "$out/batches/changed.fa" 100 n
       else for i in $(seq 0 $((B-1))); do : > "$out/batches/n$i.tsv"; done; fi
       for i in $(seq 0 $((B-1))); do
-        { python3 "$HERE/masklevel.py" carry "$prev" "$cur" "$out/batches/raw$i.tsv"; cat "$out/batches/n$i.tsv"; } > "$out/batches/raw$i.next"
+        { "$PY" "$HERE/masklevel.py" carry "$prev" "$cur" "$out/batches/raw$i.tsv"; cat "$out/batches/n$i.tsv"; } > "$out/batches/raw$i.next"
         mv "$out/batches/raw$i.next" "$out/batches/raw$i.tsv"
       done
     else
@@ -97,7 +96,7 @@ for r in $(seq 1 "$rounds"); do
     for w in $(seq 0 "$FJ" $((B-1))); do
       pids=()
       for i in $(seq "$w" $((w+FJ-1 < B-1 ? w+FJ-1 : B-1))); do
-        python3 "$HERE/masklevel.py" filter "$out/batches/raw$i.tsv" "$cur" "$out/batches/q$i.fa" 80 > "$out/batches/h$i.tsv" &
+        "$PY" "$HERE/masklevel.py" filter "$out/batches/raw$i.tsv" "$cur" "$out/batches/q$i.fa" 80 > "$out/batches/h$i.tsv" &
         pids+=($!)
       done
       for p in "${pids[@]}"; do wait "$p" || { echo "clean_library_rmb.sh: masklevel.py failed" >&2; exit 1; }; done
@@ -107,7 +106,7 @@ for r in $(seq 1 "$rounds"); do
     run_batches "$cur" 80 h
     for i in $(seq 0 $((B-1))); do cat "$out/batches/h$i.tsv"; done > "$hits"
   fi
-  python3 "$HERE/hits_to_profile.py" "$out/round$((r-1)).fa" "$hits" > "$out/depth$r.tsv"
-  python3 "$HERE/excise_by_depth.py" "$out/round$((r-1)).fa" "$out/depth$r.tsv" "$out/round$r.fa" --profile --scale "$scale" --cuts "$out/cuts$r.tsv" "$@" 2>&1 | tee "$out/round$r.log"
+  "$PY" "$HERE/hits_to_profile.py" "$out/round$((r-1)).fa" "$hits" > "$out/depth$r.tsv"
+  "$PY" "$HERE/excise_by_depth.py" "$out/round$((r-1)).fa" "$out/depth$r.tsv" "$out/round$r.fa" --profile --scale "$scale" --cuts "$out/cuts$r.tsv" "$@" 2>&1 | tee "$out/round$r.log"
 done
 cp "$out/round$rounds.fa" "$out/clean.fa"
