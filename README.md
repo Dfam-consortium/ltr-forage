@@ -56,8 +56,8 @@ Each [release](https://github.com/Dfam-consortium/ltr-forage/releases) has an
 archive for Linux (x86_64) and macOS (Apple Silicon):
 
 ```bash
-tar -xzf ltr-forage-0.2.0-x86_64-unknown-linux-gnu.tar.gz
-export PATH=$PWD/ltr-forage-0.2.0/bin:$PATH          # tcsh: set path = ($cwd/ltr-forage-0.2.0/bin $path)
+tar -xzf ltr-forage-#.#.#-x86_64-unknown-linux-gnu.tar.gz
+export PATH=$PWD/ltr-forage-#.#.#/bin:$PATH          # tcsh: set path = ($cwd/ltr-forage-#.#.#/bin $path)
 ltr-forage --version
 ```
 
