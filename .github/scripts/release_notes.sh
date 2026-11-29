@@ -2,8 +2,8 @@
 # Print a version's CHANGELOG.md section as GitHub release notes.
 # Usage: release_notes.sh <version> [changelog]
 #
-# The section runs from "## <version> ..." to the next "## " heading, without the
-# heading itself.  Hard-wrapped lines are joined, because GitHub shows each line
+# The section runs from "## <version> ..." (or "## [<version>] ...") to the next
+# "## " heading, without the heading itself.  Hard-wrapped lines are joined, because GitHub shows each line
 # break in a release description as a break on the page.  Exits non-zero if the
 # section is missing or empty.
 set -euo pipefail
@@ -18,7 +18,8 @@ changelog="${2:-CHANGELOG.md}"
 notes="$(awk -v version="$version" '
     function flush() { if (buf != "") print buf; buf = "" }
     function gap() { if (blank) { print ""; blank = 0 } printed = 1 }
-    /^## / && !in_fence { if (in_section) exit; in_section = ($2 == version); next }
+    # "## 0.3.0 ...", or the Keep a Changelog style "## [0.3.0] - ..."
+    /^## / && !in_fence { if (in_section) exit; h = $2; gsub(/^\[|\]$/, "", h); in_section = (h == version); next }
     !in_section { next }
     # fenced code: copied verbatim, never joined
     /^[[:space:]]*(```|~~~)/ { flush(); gap(); print; in_fence = !in_fence; next }
