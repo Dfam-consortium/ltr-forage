@@ -3,6 +3,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.3.1] - 2026-12-14
+### Changed
+- Built against rmblast-lib 3.2.0 (was 3.0.12) and libsufr 0.9.0 (was
+  0.8.0).  Output is unchanged: the candidate table for chr22 is identical
+  byte for byte.  libsufr 0.9.0 reads the same index format as 0.8.0, so
+  existing indexes still work, and it no longer pulls in needletail and its
+  compression libraries (bzip2, liblzma, zstd).  Building now needs Rust
+  1.88 or later (libsufr's minimum).
+
 ## [0.3.0] - 2026-11-29
 ### Added
 - ltr-forage rejects a candidate when either LTR is mostly a satellite array:

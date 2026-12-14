@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use rmblast_lib::encoding::{encode_iupac, NUCL_SENTINEL};
 use rmblast_lib::hits::Strand;
 use rmblast_lib::matrix::ScoreMatrix;
-use rmblast_lib::options::{MtMode, SearchParams, SeedMode};
+use rmblast_lib::options::{MtMode, SearchParams};
 use rmblast_lib::search::engine::search_query_vs_subject;
 
 /// RepeatMasker's nucleotide comparison matrix, embedded so the stage needs
@@ -83,7 +83,6 @@ impl Aligner {
             mask_level: 101,
             num_threads: 1,
             mt_mode: MtMode::SplitByDb,
-            seed_mode: SeedMode::Combined,
         };
         Ok(Aligner { params, matrix })
     }

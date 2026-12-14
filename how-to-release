@@ -83,7 +83,7 @@ PREFIX itself (/usr/local by default).
 
 ## Dependencies pinned for the build
 
-libsufr comes from crates.io (0.8.0, Cargo.toml), and rmblast-lib is a git dependency pinned to a tag of
+libsufr comes from crates.io (0.9.0, Cargo.toml), and rmblast-lib is a git dependency pinned to a tag of
 Dfam-consortium/RMBlast.  A libsufr whose index format changes (sufr 0.8.0 wrote version 7) makes every
 existing index unreadable: say so in the CHANGELOG, and update the version check in pipeline/ltr_library.py
 (sufr_index_problem) and the minimum sufr version it asks for.

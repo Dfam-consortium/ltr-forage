@@ -1,6 +1,6 @@
 [package]
 name = "ltr-forage"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -9,8 +9,8 @@ name = "ltr-forage"
 path = "src/main.rs"
 
 [dependencies]
-libsufr = "0.8.0"
-rmblast-lib = { git = "https://github.com/Dfam-consortium/RMBlast.git", tag = "3.0.12" }
+libsufr = "0.9.0"
+rmblast-lib = { git = "https://github.com/Dfam-consortium/RMBlast.git", tag = "3.2.0" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
